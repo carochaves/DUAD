@@ -1,102 +1,74 @@
 from datetime import date
 
 from flask import Flask, jsonify, request
-from psycopg import sql
-
-from car_rental.db import get_connection
-
 from psycopg.errors import UniqueViolation
+
+from car_rental import cars_repository, rentals_repository, users_repository
+
 
 app = Flask(__name__)
 
-USER_FIELDS = {
-    "id": int,
-    "full_name": str,
-    "email": str,
-    "username": str,
-    "date_of_birth": date.fromisoformat,
-    "status": str,
-}
 
-CAR_FIELDS = {
-    "id": int,
-    "brand": str,
-    "model": str,
-    "manufacturing_year": int,
-    "status": str,
-}
-
-RENTAL_FIELDS = {
-    "id": int,
-    "user_id": int,
-    "car_id": int,
-    "rental_date": date.fromisoformat,
-    "status": str,
-}
+def serialize_record(record):
+    return {
+        field: value.isoformat() if isinstance(value, date) else value
+        for field, value in record.items()
+    }
 
 
-def list_records(table_name, fields):
-    columns = sql.SQL(", ").join(sql.Identifier(field) for field in fields)
-    query = sql.SQL("SELECT {} FROM {}").format(
-        columns,
-        sql.Identifier("lyfter_car_rental", table_name),
-    )
-
-    conditions = []
-    values = []
+def list_response(fields, list_records):
+    filters = {}
 
     for field, value in request.args.items():
         if field not in fields:
             return jsonify({"error": f"Filtro no válido: {field}"}), 400
 
         try:
-            values.append(fields[field](value))
+            if "\x00" in value:
+                raise ValueError
+
+            filters[field] = fields[field](value)
         except ValueError:
             return jsonify({"error": f"Valor no válido para {field}"}), 400
 
-        conditions.append(sql.SQL("{} = %s").format(sql.Identifier(field)))
+    records = list_records(filters)
+    return jsonify([serialize_record(record) for record in records])
 
-    if conditions:
-        query += sql.SQL(" WHERE ") + sql.SQL(" AND ").join(conditions)
 
-    query += sql.SQL(" ORDER BY id")
+def valid_text(value):
+    return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
 
-    with get_connection() as connection:
-        records = connection.execute(query, values).fetchall()
 
-    for record in records:
-        for field, value in record.items():
-            if isinstance(value, date):
-                record[field] = value.isoformat()
-
-    return jsonify(records)
+def valid_id(value):
+    return type(value) is int and 1 <= value <= 2_147_483_647
 
 
 @app.get("/users")
 def list_users():
-    return list_records("users", USER_FIELDS)
+    return list_response(users_repository.FIELDS, users_repository.list_users)
 
 
 @app.get("/cars")
 def list_cars():
-    return list_records("cars", CAR_FIELDS)
+    return list_response(cars_repository.FIELDS, cars_repository.list_cars)
 
 
 @app.get("/rentals")
 def list_rentals():
-    return list_records("rentals", RENTAL_FIELDS)
+    return list_response(rentals_repository.FIELDS, rentals_repository.list_rentals)
+
 
 @app.post("/users")
 def create_user():
     data = request.get_json(silent=True)
-    required_fields = ("full_name", "email", "username", "password", "date_of_birth")
 
     if not isinstance(data, dict):
         return jsonify({"error": "Enviá un objeto JSON."}), 400
 
+    required_fields = ("full_name", "email", "username", "password", "date_of_birth")
+
     for field in required_fields:
-        value = data.get(field)
-        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        if not valid_text(data.get(field)):
             return jsonify({"error": f"El campo {field} debe ser un texto válido."}), 400
 
     try:
@@ -108,31 +80,23 @@ def create_user():
         return jsonify({"error": "La fecha de nacimiento no puede ser futura."}), 400
 
     password = data["password"]
+
     if len(password.encode("utf-8")) > 72:
         return jsonify({"error": "La contraseña debe tener como máximo 72 bytes."}), 400
 
     try:
-        with get_connection() as connection:
-            user = connection.execute(
-                """
-                INSERT INTO lyfter_car_rental.users
-                    (full_name, email, username, password_hash, date_of_birth)
-                VALUES (%s, %s, %s, crypt(%s, gen_salt('bf')), %s)
-                RETURNING id, full_name, email, username, date_of_birth, status
-                """,
-                (
-                    data["full_name"].strip(),
-                    data["email"].strip(),
-                    data["username"].strip(),
-                    password,
-                    birth_date,
-                ),
-            ).fetchone()
+        user = users_repository.create_user(
+            data["full_name"].strip(),
+            data["email"].strip(),
+            data["username"].strip(),
+            password,
+            birth_date,
+        )
     except UniqueViolation:
         return jsonify({"error": "El correo o el username ya está registrado."}), 409
 
-    user["date_of_birth"] = user["date_of_birth"].isoformat()
-    return jsonify(user), 201
+    return jsonify(serialize_record(user)), 201
+
 
 @app.post("/cars")
 def create_car():
@@ -145,26 +109,18 @@ def create_car():
     model = data.get("model")
     year = data.get("manufacturing_year")
 
-    if not isinstance(brand, str) or not brand.strip() or "\x00" in brand:
+    if not valid_text(brand):
         return jsonify({"error": "La marca debe ser un texto válido."}), 400
 
-    if not isinstance(model, str) or not model.strip() or "\x00" in model:
+    if not valid_text(model):
         return jsonify({"error": "El modelo debe ser un texto válido."}), 400
 
     if type(year) is not int or not 1886 <= year <= date.today().year + 1:
         return jsonify({"error": "Ingresá un año de fabricación válido."}), 400
 
-    with get_connection() as connection:
-        car = connection.execute(
-            """
-            INSERT INTO lyfter_car_rental.cars (brand, model, manufacturing_year)
-            VALUES (%s, %s, %s)
-            RETURNING id, brand, model, manufacturing_year, status
-            """,
-            (brand.strip(), model.strip(), year),
-        ).fetchone()
-
+    car = cars_repository.create_car(brand.strip(), model.strip(), year)
     return jsonify(car), 201
+
 
 @app.post("/rentals")
 def create_rental():
@@ -177,119 +133,78 @@ def create_rental():
     car_id = data.get("car_id")
 
     for field, value in (("user_id", user_id), ("car_id", car_id)):
-        if type(value) is not int or not 1 <= value <= 2_147_483_647:
+        if not valid_id(value):
             return jsonify({"error": f"{field} debe ser un ID entero positivo válido."}), 400
 
-    with get_connection() as connection:
-        user = connection.execute(
-            """
-            SELECT status
-            FROM lyfter_car_rental.users
-            WHERE id = %s
-            FOR SHARE
-            """,
-            (user_id,),
-        ).fetchone()
+    rental, error = rentals_repository.create_rental(user_id, car_id)
 
-        if user is None:
-            return jsonify({"error": "El usuario no existe."}), 404
+    if error == "user_not_found":
+        return jsonify({"error": "El usuario no existe."}), 404
 
-        if user["status"] != "active":
-            return jsonify({"error": "La cuenta del usuario debe estar activa."}), 409
+    if error == "user_inactive":
+        return jsonify({"error": "La cuenta del usuario debe estar activa."}), 409
 
-        car = connection.execute(
-            """
-            UPDATE lyfter_car_rental.cars
-            SET status = 'rented'
-            WHERE id = %s AND status = 'available'
-            RETURNING id
-            """,
-            (car_id,),
-        ).fetchone()
+    if error == "car_not_found":
+        return jsonify({"error": "El automóvil no existe."}), 404
 
-        if car is None:
-            return jsonify({"error": "El automóvil no existe o no está disponible."}), 409
+    if error == "car_unavailable":
+        return jsonify({"error": "El automóvil no está disponible."}), 409
 
-        rental = connection.execute(
-            """
-            INSERT INTO lyfter_car_rental.rentals (user_id, car_id)
-            VALUES (%s, %s)
-            RETURNING id, user_id, car_id, rental_date, status
-            """,
-            (user_id, car_id),
-        ).fetchone()
+    return jsonify(serialize_record(rental)), 201
 
-    rental["rental_date"] = rental["rental_date"].isoformat()
-    return jsonify(rental), 201
 
-def set_rental_status(rental_id, status):
-    with get_connection() as connection:
-        rental = connection.execute(
-            """
-            WITH updated_rental AS (
-                UPDATE lyfter_car_rental.rentals
-                SET status = %s
-                WHERE id = %s AND status = 'active'
-                RETURNING id, car_id, status
-            )
-            UPDATE lyfter_car_rental.cars AS car
-            SET status = 'available'
-            FROM updated_rental AS rental
-            WHERE car.id = rental.car_id
-            RETURNING rental.id AS rental_id,
-                      rental.status AS rental_status,
-                      car.id AS car_id,
-                      car.status AS car_status
-            """,
-            (status, rental_id),
-        ).fetchone()
+@app.patch("/cars/<int:car_id>/status")
+def update_car_status(car_id):
+    data = request.get_json(silent=True)
+    status = data.get("status") if isinstance(data, dict) else None
 
-        if rental is None:
-            existing_rental = connection.execute(
-                "SELECT id FROM lyfter_car_rental.rentals WHERE id = %s",
-                (rental_id,),
-            ).fetchone()
+    if status not in ("available", "disabled"):
+        return jsonify({"error": "Usá available o disabled."}), 400
 
-            if existing_rental is None:
-                return jsonify({"error": "El alquiler no existe."}), 404
+    car, error = cars_repository.update_status(car_id, status)
 
-            return jsonify({"error": "Solo se puede cambiar un alquiler activo."}), 409
+    if error == "car_not_found":
+        return jsonify({"error": "El automóvil no existe."}), 404
 
-    return jsonify(rental), 200
+    if error == "car_rented":
+        return jsonify({"error": "El automóvil tiene un alquiler activo."}), 409
+
+    return jsonify(car), 200
+
+
+def set_user_status(user_id, status):
+    user = users_repository.update_status(user_id, status)
+
+    if user is None:
+        return jsonify({"error": "El usuario no existe."}), 404
+
+    return jsonify(user), 200
+
+
+@app.patch("/users/<int:user_id>/status")
+def update_user_status(user_id):
+    data = request.get_json(silent=True)
+    status = data.get("status") if isinstance(data, dict) else None
+
+    if status not in ("active", "inactive", "delinquent"):
+        return jsonify({"error": "Usá active, inactive o delinquent."}), 400
+
+    return set_user_status(user_id, status)
+
+
+@app.patch("/users/<int:user_id>/delinquent")
+def flag_user_as_delinquent(user_id):
+    return set_user_status(user_id, "delinquent")
 
 
 def set_rental_status(rental_id, status):
-    with get_connection() as connection:
-        rental = connection.execute(
-            """
-            WITH updated_rental AS (
-                UPDATE lyfter_car_rental.rentals
-                SET status = %s
-                WHERE id = %s AND status = 'active'
-                RETURNING id, car_id, status
-            )
-            UPDATE lyfter_car_rental.cars AS car
-            SET status = 'available'
-            FROM updated_rental AS rental
-            WHERE car.id = rental.car_id
-            RETURNING rental.id AS rental_id,
-                      rental.status AS rental_status,
-                      car.id AS car_id,
-                      car.status AS car_status
-            """,
-            (status, rental_id),
-        ).fetchone()
+    rental, error = rentals_repository.update_status(rental_id, status)
 
-        if rental is None:
-            existing_rental = connection.execute(
-                "SELECT id FROM lyfter_car_rental.rentals WHERE id = %s",
-                (rental_id,),
-            ).fetchone()
+    if error == "rental_not_found":
+        return jsonify({"error": "El alquiler no existe."}), 404
 
-            if existing_rental is None:
-                return jsonify({"error": "El alquiler no existe."}), 404
-
-            return jsonify({"error": "Solo se puede cambiar un alquiler activo."}), 409
+    if error == "rental_not_active":
+        return jsonify({"error": "Solo se puede cambiar un alquiler activo."}), 409
 
     return jsonify(rental), 200
 
@@ -308,35 +223,3 @@ def update_rental_status(rental_id):
         return jsonify({"error": "Usá completed o cancelled."}), 400
 
     return set_rental_status(rental_id, status)
-
-
-@app.patch("/users/<int:user_id>/status")
-def update_user_status(user_id):
-    data = request.get_json(silent=True)
-    status = data.get("status") if isinstance(data, dict) else None
-
-    if status not in ("active", "inactive", "delinquent"):
-        return jsonify({"error": "Usá active, inactive o delinquent."}), 400
-
-    return set_user_status(user_id, status)
-
-def set_user_status(user_id, status):
-    with get_connection() as connection:
-        user = connection.execute(
-            """
-            UPDATE lyfter_car_rental.users
-            SET status = %s
-            WHERE id = %s
-            RETURNING id, username, status
-            """,
-            (status, user_id),
-        ).fetchone()
-
-    if user is None:
-        return jsonify({"error": "El usuario no existe."}), 404
-
-    return jsonify(user), 200
-
-@app.patch("/users/<int:user_id>/delinquent")
-def flag_user_as_delinquent(user_id):
-    return set_user_status(user_id, "delinquent")
